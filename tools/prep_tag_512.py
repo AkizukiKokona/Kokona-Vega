@@ -97,6 +97,11 @@ def _fetch_danbooru(tag: str, limit: int, img_dir: Path, manifest_p: Path) -> Li
 def _encode_dcae_512(rows: List[Dict], size: int, dcae_ckpt: str,
                      efficientvit_dir: str, out_pt: Path) -> Tuple[List[Dict], torch.Tensor]:
     """用 MIT 原版 efficientvit DC-AE f32c32 预编码为 [N, 32, H/32, W/32]。"""
+    if out_pt.exists():
+        obj = torch.load(out_pt, weights_only=False)
+        z_all = obj["z"] if isinstance(obj, dict) else obj
+        print(f"  [DC-AE 跳过] 已存在 {out_pt} {tuple(z_all.shape)}", flush=True)
+        return rows[:z_all.shape[0]], z_all
     sys.path.insert(0, str(Path(efficientvit_dir).resolve()))
     try:
         import onnxsim  # noqa: F401
@@ -146,6 +151,9 @@ def _encode_dcae_512(rows: List[Dict], size: int, dcae_ckpt: str,
 
 def _encode_qwen_text(rows: List[Dict], teacher_dir: str, out_pt: Path, max_len: int = 48) -> None:
     """用本地 Qwen3.5-4B-Base 抽取多层聚合特征 [N, max_len, 2560]。"""
+    if out_pt.exists():
+        print(f"  [Qwen3.5 跳过] 已存在 {out_pt}", flush=True)
+        return
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
 
     tok = AutoTokenizer.from_pretrained(teacher_dir, local_files_only=True)
@@ -167,6 +175,7 @@ def _encode_qwen_text(rows: List[Dict], teacher_dir: str, out_pt: Path, max_len:
     except Exception:  # noqa: BLE001
         model = AutoModelForCausalLM.from_pretrained(
             teacher_dir, torch_dtype=torch.bfloat16, device_map="auto",
+            max_memory={0: "6GiB", "cpu": "16GiB"}, low_cpu_mem_usage=True,
             trust_remote_code=True, local_files_only=True,
         ).eval()
 
