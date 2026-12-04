@@ -55,6 +55,7 @@ def _sample_euler(
     text_ctx: torch.Tensor,
     steps: int,
     cfg: float,
+    rf_mode: bool = False,
 ) -> torch.Tensor:
     dev = noise.device
     B = noise.shape[0]
@@ -64,7 +65,7 @@ def _sample_euler(
     cfg_t = torch.full((B,), cfg, device=dev)
     for i in range(steps):
         t_cur = torch.full((B,), float(ts[i]), device=dev)
-        r_nxt = torch.full((B,), float(ts[i + 1]), device=dev)
+        r_nxt = t_cur if rf_mode else torch.full((B,), float(ts[i + 1]), device=dev)
         dt = float(ts[i] - ts[i + 1])
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
             v_cond, _, _ = model(x, t_cur, r=r_nxt, cfg_scale=cfg_t, text_ctx=text_ctx)
@@ -102,6 +103,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--n-prompts", type=int, default=4)
     ap.add_argument("--n-seeds", type=int, default=4)
     ap.add_argument("--latent-hw", type=int, default=8)
+    ap.add_argument("--save-singles", action="store_true", help="同时保存单张独立 PNG")
+    ap.add_argument("--rf-mode", action="store_true", help="纯 Rectified Flow 模式（r=t）")
     ap.add_argument("--out-dir", default="out/s4_next/samples")
     a = ap.parse_args(argv)
 
@@ -136,7 +139,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             g = torch.Generator(device=dev).manual_seed(2026 + s)
             z1 = torch.randn((1, cfg.latent_ch, a.latent_hw, a.latent_hw), generator=g, device=dev)
             z1 = z1.expand(sel_emb.shape[0], -1, -1, -1).contiguous()
-            z0 = _sample_euler(model, z1, sel_emb, steps=st, cfg=a.cfg)
+            z0 = _sample_euler(model, z1, sel_emb, steps=st, cfg=a.cfg, rf_mode=a.rf_mode)
             rows_z.append(z0.cpu())
         # [n_prompts * n_seeds, C, H, W] 按「行=提示词, 列=种子」排布
         grid_z = torch.stack(rows_z, dim=1).reshape(-1, cfg.latent_ch, a.latent_hw, a.latent_hw)
@@ -163,6 +166,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sheet_p = out_dir / f"sheet_s{st}_cfg{int(a.cfg)}.png"
             sheet.save(sheet_p)
             saved_sheets.append(str(sheet_p))
+            if a.save_singles:
+                n_p = sel_emb.shape[0]
+                for idx_im, im in enumerate(imgs):
+                    p_i, s_j = divmod(idx_im, a.n_seeds)
+                    sp = out_dir / f"single_p{p_i}_s{s_j}_step{st}.png"
+                    im.save(sp)
             print(f"  [已解码] {st:2d} 步 (cfg={a.cfg}) -> {sheet_p}", flush=True)
 
     meta_p = out_dir / "prompts_meta.json"

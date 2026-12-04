@@ -35,14 +35,15 @@ def _gl(in_f: int, out_f: int, std: float = 0.02, bias: bool = False,
 
 
 class LinearCompressedSelfAttn(nn.Module):
-    """EDiT 图像内线性压缩自注意力（K/V 空间池化聚合，避免 N×N 显存墙）。"""
+    """EDiT 图像内线性压缩自注意力（仅在高 token 网格 N >= min_compress_tokens 时压缩 K/V）。"""
 
     def __init__(self, dim: int, heads: int, compress_ratio: int = 4,
-                 trainable: bool = False):
+                 min_compress_tokens: int = 1024, trainable: bool = False):
         super().__init__()
         self.heads = heads
         self.head_dim = dim // heads
         self.compress_ratio = compress_ratio
+        self.min_compress_tokens = min_compress_tokens
         self.qkv = _gl(dim, 3 * dim, trainable=trainable)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
@@ -57,7 +58,7 @@ class LinearCompressedSelfAttn(nn.Module):
         v = v.view(B, N, H, Dh).transpose(1, 2)
 
         r = self.compress_ratio
-        if r > 1 and N >= r and N % r == 0:
+        if r > 1 and N >= self.min_compress_tokens and N % r == 0:
             k = k.reshape(B, H, N // r, r, Dh).mean(dim=3)
             v = v.reshape(B, H, N // r, r, Dh).mean(dim=3)
         out = F.scaled_dot_product_attention(q, k, v)
