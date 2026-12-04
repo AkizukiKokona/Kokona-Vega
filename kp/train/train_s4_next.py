@@ -193,6 +193,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--mask-ratio", type=float, default=0.0, help="Patch-Masking 比例")
     ap.add_argument("--meanflow-prob", type=float, default=0.5, help="采样 r<t 区间步的概率")
     ap.add_argument("--val-split", type=int, default=200, help="末尾留出作为验证集的样本数")
+    ap.add_argument("--extra-latents", default=None, help="可选：额外画风融合 latent .pt")
+    ap.add_argument("--extra-text-emb", default=None, help="可选：额外画风融合文本 embedding .pt")
+    ap.add_argument("--extra-repeat", type=int, default=1, help="额外画风数据在训练池中的过采样倍数")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--ckpt-every", type=int, default=1000)
     ap.add_argument("--resume", default=None, help="可选：从已有检查点续训")
@@ -205,7 +208,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     lat_obj = torch.load(a.latents, weights_only=False)
     txt_obj = torch.load(a.text_emb, weights_only=False)
-    latents = lat_obj["z"].float() if isinstance(lat_obj, dict) else lat_obj.float()
+    latents = lat_obj["z"] if isinstance(lat_obj, dict) else lat_obj
     embs = txt_obj["emb"] if isinstance(txt_obj, dict) else txt_obj  # 保留 CPU fp16 省内存
 
     n = min(latents.shape[0], embs.shape[0])
@@ -214,6 +217,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tr_n = n - val_n
     tr_lat, val_lat = latents[:tr_n], (latents[tr_n:] if val_n > 0 else latents[:min(32, n)])
     tr_emb, val_emb = embs[:tr_n], (embs[tr_n:] if val_n > 0 else embs[:min(32, n)])
+
+    if a.extra_latents and a.extra_text_emb:
+        ex_lat_o = torch.load(a.extra_latents, weights_only=False)
+        ex_txt_o = torch.load(a.extra_text_emb, weights_only=False)
+        ex_lat = ex_lat_o["z"] if isinstance(ex_lat_o, dict) else ex_lat_o
+        ex_emb = ex_txt_o["emb"] if isinstance(ex_txt_o, dict) else ex_txt_o
+        ex_n = min(ex_lat.shape[0], ex_emb.shape[0])
+        ex_use = max(1, ex_n - 20)  # 留出末尾 20 条防止与验证出图重叠
+        rep = max(1, a.extra_repeat)
+        tr_lat = torch.cat([tr_lat.to(torch.float16)] + [ex_lat[:ex_use].to(torch.float16)] * rep, dim=0)
+        tr_emb = torch.cat([tr_emb.to(torch.float16)] + [ex_emb[:ex_use].to(torch.float16)] * rep, dim=0)
+        tr_n = int(tr_lat.shape[0])
+        print(f"  [融合] 已混入额外画风 {ex_use}×{rep} 条 -> 总训练池 {tr_n} 条", flush=True)
 
     latent_ch = int(latents.shape[1])
     text_dim = int(embs.shape[-1])
