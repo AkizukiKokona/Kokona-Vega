@@ -37,8 +37,10 @@ import os
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-# Qwen3 的 HF 名（设计稿指定它是文本塔的教师）
-QWEN3 = "Qwen/Qwen3-4B"
+# Qwen3.5-4B-Base 的 HF 名（2026-10-05 决策：文本塔教师已从 Qwen3-4B 升级为 Qwen3.5-4B-Base）
+TEACHER_MODEL = "Qwen/Qwen3.5-4B-Base"
+# 兼容别名（保留以防外部脚本引用，指向同一真实教师）
+QWEN3 = TEACHER_MODEL
 # 慢网环境的既定端点（实测 huggingface.co 时通时断，hf-mirror 稳定）
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HTTP_PROXY", "http://127.0.0.1:7897")
@@ -60,29 +62,41 @@ PROBE_ZH = (
 PROBE_STRESS = "文字：心夏北极星 沫夏澄影 2026"
 
 
-#: 本地 tokenizer 缓存（⛔ 慢网/镜像不通时的回退；已实测可用）
-LOCAL_DIR = Path("models/Qwen3-4B-tokenizer")
+#: 本地 tokenizer 缓存（⛔ 慢网/镜像不通时的回退；已与 cache_teacher_emb.py 对齐）
+LOCAL_DIR = Path("models/Qwen3.5-4B-Base")
 
 
-def load_tokenizer(name: str = QWEN3, local_first: bool = True):
+def load_tokenizer(name: str = TEACHER_MODEL, local_first: bool = True,
+                   local_only: bool = False):
     """加载 tokenizer（⛔ 只读词表，**不下载模型权重**）。
 
     ⭐ **本地优先**（实测必需）：慢网下 `from_pretrained` 会失败
     （`JSONDecodeError` —— 镜像返回的 HTML/限流页被当成 JSON）。
-    ⇒ 先试 `models/Qwen3-4B-tokenizer/`（本地四个文件），再回落到远端。
+    ⇒ 先试 `Path(name)`（若本身就是本地目录）或 `models/Qwen3.5-4B-Base/`（本地词表），再回落到远端。
+    ⇒ `local_only=True` 时绝不发起网络请求（缺本地资产直接报 `FileNotFoundError`）。
 
     需要的四个文件（Qwen 系）：
-        `tokenizer.json`（真词表，11.4MB）· `tokenizer_config.json` · `vocab.json` · `merges.txt`
+        `tokenizer.json`（真词表）· `tokenizer_config.json` · `vocab.json` · `merges.txt`
     ⚠️ **只有 `tokenizer_config.json` 不够** —— 那是配置，不是词表
     （踩过：HF 缓存里正好只有它 ⇒ 报 JSONDecodeError）。
     """
     from transformers import AutoTokenizer
-    if local_first and LOCAL_DIR.is_dir() and (LOCAL_DIR / "tokenizer.json").exists():
-        try:
-            return AutoTokenizer.from_pretrained(str(LOCAL_DIR))
-        except Exception as e:                                # noqa: BLE001
-            print(f"⚠️ 本地 tokenizer 不可用（{type(e).__name__}），回落远端")
-    return AutoTokenizer.from_pretrained(name)
+    cand_dirs: List[Path] = []
+    p_name = Path(name)
+    if p_name.is_dir():
+        cand_dirs.append(p_name)
+    if local_first and LOCAL_DIR not in cand_dirs:
+        cand_dirs.append(LOCAL_DIR)
+    for d in cand_dirs:
+        if d.is_dir() and (d / "tokenizer.json").exists():
+            try:
+                return AutoTokenizer.from_pretrained(str(d), local_files_only=True)
+            except Exception as e:                            # noqa: BLE001
+                print(f"⚠️ 本地 tokenizer ({d}) 不可用（{type(e).__name__}），回落远端")
+    if local_only:
+        raise FileNotFoundError(
+            f"local_only=True 且本地 tokenizer 不完整或不存在：{LOCAL_DIR}")
+    return AutoTokenizer.from_pretrained(name, local_files_only=local_only)
 
 
 def han_coverage(tok, text: str) -> tuple:
@@ -100,10 +114,10 @@ def han_coverage(tok, text: str) -> tuple:
     return len(han), ok, unk
 
 
-def probe(name: str = QWEN3) -> Dict:
+def probe(name: str = TEACHER_MODEL, local_only: bool = False) -> Dict:
     out: Dict = {"tokenizer": name, "endpoint": os.environ.get("HF_ENDPOINT")}
     try:
-        tok = load_tokenizer(name)
+        tok = load_tokenizer(name, local_only=local_only)
     except Exception as e:                                    # noqa: BLE001
         out["错误"] = f"{type(e).__name__}: {str(e)[:160]}"
         out["提示"] = ("⛔ 拿不到 tokenizer ⇒ **中文无法进入模型**。"
@@ -151,10 +165,10 @@ def probe(name: str = QWEN3) -> Dict:
     return out
 
 
-def encode_file(src: str, out: str, name: str = QWEN3,
-                max_len: int = 512) -> Dict:
+def encode_file(src: str, out: str, name: str = TEACHER_MODEL,
+                max_len: int = 512, local_only: bool = False) -> Dict:
     """把 jsonl（每行 {"caption": ...}）编码成 ids 并落盘。"""
-    tok = load_tokenizer(name)
+    tok = load_tokenizer(name, local_only=local_only)
     rows: List[Dict] = []
     skipped = 0
     p = Path(src)
@@ -193,7 +207,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--probe", action="store_true", help="探测词表 + 中文覆盖率")
     ap.add_argument("--encode", default=None, help="jsonl（caption 字段）→ ids")
     ap.add_argument("--out", default="out/text_ids.pt")
-    ap.add_argument("--tokenizer", default=QWEN3)
+    ap.add_argument("--tokenizer", default=TEACHER_MODEL)
     a = ap.parse_args(argv)
 
     if a.encode:

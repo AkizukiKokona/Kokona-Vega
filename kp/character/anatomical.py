@@ -113,7 +113,7 @@ class AnatomicalPrior:
     @staticmethod
     def _splittable(a: np.ndarray) -> bool:
         """alpha 边缘是否**足够锐利** ⇒ 值得按颜色切。
-        ⚠️ **不锐利就退��几何先验**（宁可用粗区域，不伪��细边界）。"""
+        ⚠️ **不锐利就退回几何先验**（宁可用粗区域，不伪造细边界）。"""
         al = a[..., 3].astype(np.float32) / 255.0
         edge = np.abs(np.diff(al, axis=0)).mean() + np.abs(np.diff(al, axis=1)).mean()
         return float(edge) > 0.02

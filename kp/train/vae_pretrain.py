@@ -395,16 +395,6 @@ class _ShardStreamSource:
 # ---------------------------------------------------------------------------
 # 损失
 # ---------------------------------------------------------------------------
-def per_patch_gan_placeholder(x: torch.Tensor) -> torch.Tensor:
-    """**占位**：真正的 adversarial / LPIPS 损失尚未实现。
-
-    ⛔ 明确留空而不是塞一个假的 L2 上去：VAE 没有 perceptual loss 时
-    重建会偏「糊」，这个糊是**已知且如实报告**的局限，不是 bug。
-    ⭐ 替代方案已落地：`multiscale_perceptual`（零依赖，见下）。
-    """
-    return torch.zeros((), device=x.device, dtype=x.dtype)
-
-
 def multiscale_perceptual(rec: torch.Tensor, x: torch.Tensor,
                           scales: Sequence[int] = (1, 2, 4)) -> torch.Tensor:
     """🔴 **多尺度感知损失（零依赖的 LPIPS 替代）**。

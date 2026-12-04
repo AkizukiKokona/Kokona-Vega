@@ -3,7 +3,12 @@
 > **自研文生图架构**（非 SDXL / Flux 修补）。主打二次元 / 日系，写实是**主干内生的 domain 旋钮**。
 > **无底模，一个权重都不继承。**
 
-⚠️ **本仓库是「设计 + 参考实现骨架」，不是成品模型。** 骨架自检 **139/139** 通过（纯 CPU）。
+⚠️ **本仓库是「设计 + 参考实现骨架 + S4-Next 新主干」，不是成品模型。** 离线纯 CPU 骨架自检 **150 项**（无 `models/` 资产的新克隆环境自动离线跳过需词表项；含 `models/` 资产全量通过）。
+
+> 🧭 **S4-Next 架构演进方向（2026-12-03 拍板）**：
+> - **压缩器**：**DC-AE f32c32（32×）+ REPA** vs **RAE**（8GB 实测对照后定型）
+> - **DiT 主干**：升级为 **DiT-Air（共享 adaLN 瘦身）+ EDiT 混搭注意力 + REPA 语义对齐 + Patch-Masking**
+> - **少步目标**：直接采用 **Improved MeanFlow**，一步到位支持少步生成（砍掉后期多模型在线蒸馏）
 
 ---
 
@@ -89,9 +94,9 @@
 
 | 件 | 规模 | 作用 |
 |---|---|---|
-| **文本塔** | ~220M LLM（自 Qwen3-4B 蒸馏） | ⭐ **天生支持中文**（不是 CLIP） |
-| **自研 DiT 主干** | KP-S 0.6B / KP-M 1.5B | 单流 + 混合注意力 3:1 + QK-Norm + RF |
-| **VAE** | 32× 压缩 | 语义 8ch（DINOv3）+ 细节 32ch（DC-AE 式）= **40ch 混合 latent** |
+| **文本塔** | ~290.4M LLM（自 **Qwen3.5-4B-Base** 蒸馏） | ⭐ **天生支持中文**（不是 CLIP，无 77 token 限制） |
+| **自研 DiT 主干** | KP-S ~0.59B / KP-M ~1.656B | 单流 + DiT-Air 共享 adaLN + EDiT 混搭注意力 + QK-Norm + Improved MeanFlow |
+| **VAE** | 32× 压缩 | **DC-AE f32c32（32ch）**（已于 2026-10-05 取代 40ch 混合 latent；后续对照 RAE） |
 | **能力挂件** | 100M–1B | ∥-Pack / Δ-Pack / SVDPack / 擦除算子 `E` |
 
 **1024² 仅 1024 个图像 token**（显存第一因是 token 数，不是参数量）。
@@ -124,21 +129,9 @@
 
 > ### 🤖 给接手这个仓库的 AI / 新同事
 >
-> 👉 **换环境 / 换智能体 / 交接时，先看 [`HANDOFF.md`](HANDOFF.md)** —— 它讲**怎么高效干活**
-> （并行作业纪律、agent 派活纪律、本机陷阱、待拍板清单、移交时的半成品）。
-> 然后看 [`ONBOARDING.md`](ONBOARDING.md) —— 项目全貌与接手指南。
->
-> 然后按这个顺序读：
->
-> ```bash
-> ① .workbuddy/memory/MEMORY.md        # 决策 + 硬约束 + 协作约定（**最重要**）
-> ② .workbuddy/memory/MEMORY_ops.md    # 本机环境细则、数据交付规范
-> ③ .workbuddy/memory/MEMORY_archive.md# 实测数字（跑分、量化、显存）
-> ④ .workbuddy/memory/2026-10-*.md     # 逐日日志，末尾有「**下一步**」
-> ```
->
-> 读完直接看 `design/KokonaPolaris_架构设计方案.md`（项目的真相）。
-> 代码是**骨架**，不跑训练；它承载的是「可验收的不变量」，自检就是验收单。
+> - 直接以本 `README.md`、`CHECKPOINT.md`、`.workbuddy/memory/MEMORY.md` 与 `design/KokonaPolaris_架构设计方案.md`（v1.19）为准。
+> - 2026-10 期间的旧版交接/审计快照及已证伪的设计补充已统一归档至 `archive/2026-12-03_S4旧版归档/`。
+> - 新主干代码位于 `kp/models/dit_next.py`（`S4NextDiT`）与 `kp/train/s4_next_loss.py`。
 
 ```bash
 git clone https://github.com/AkizukiKokona/KokonaPolaris-S4.git
@@ -148,11 +141,11 @@ cd KokonaPolaris-S4
 python tools/onboard.py
 ```
 
-**只需要 `torch` / `numpy` / `pillow` 就能跑全部 73 项自检**（纯 CPU，无需下载模型）。
+**`torch` / `numpy` / `pillow` 可跑离线骨架自检（150 项，需 `models/` 资产的词表项在无资产时自动离线跳过）**；下载 `models/` 资产后跑全量自检。
 
 | 常用命令 | 作用 |
 |---|---|
-| `python -m kp.selftest` | **73 项不变量自检**（纯 CPU，夜间安全） |
+| `python -m kp.selftest` | **150 项不变量自检**（纯 CPU，离线安全） |
 | `python -m kp.arch_report` | 架构速览 + 真实参数量核对 |
 | `python -m kp.character.pipeline` | 角色卡数据管线 |
 | `python -m kp.train.fitter` | Character Fitter 训练闭环 |
@@ -191,11 +184,11 @@ python tools/onboard.py
 ## 仓库结构
 
 ```
-design/     设计稿（主文档 v1.14 + 补充 01–11 + 迁移手册）★ 项目的真相
-kp/         参考实现骨架（44 个 Python 文件，全部纯 CPU 可跑）
+design/     设计稿（主文档 v1.19 + 补充 01–14 + 迁移手册）★ 项目的真相
+kp/         参考实现骨架（纯 CPU 可跑）
   config.py     全部可调旋钮（QUANT / CAP / CAPTION / AXIS / LATENT / DIT）
   paths.py      路径唯一真源（三级探测，跨机可移植）
-  latent/       40ch 混合 latent + 打包纯函数
+  latent/       32ch latent 切分与打包纯函数（对齐 DC-AE f32c32）
   capability/   bus / delta_pack / svd_pack / parallel_pack / erase
   models/       dit / vae / text_tower / charabridge
   character/    card / fitter / pairing / dataset / pipeline

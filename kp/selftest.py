@@ -2511,9 +2511,9 @@ def main() -> int:
         """
         from kp.text.tokenizer import load_tokenizer, han_coverage, HAN_COVERAGE_GATE
         try:
-            tok = load_tokenizer()
+            tok = load_tokenizer(local_only=True)
         except Exception as e:                              # noqa: BLE001
-            return f"⚠️ 拿不到 tokenizer（{type(e).__name__}），本条跳过"
+            return f"⚠️ 无本地 tokenizer 资产（{type(e).__name__}），离线跳过"
         tot = ok = 0
         for s in ("一名黑色长发的少女站在樱花树下，穿着校服。",
                   "赛博朋克风格的城市夜景，霓虹灯牌，机械义肢。",
@@ -2540,9 +2540,9 @@ def main() -> int:
         from kp.text.tokenizer import load_tokenizer
         from kp.models.text_tower import TextTowerCfg
         try:
-            tok = load_tokenizer()
+            tok = load_tokenizer(local_only=True)
         except Exception:                                 # noqa: BLE001
-            return "⚠️ 拿不到 tokenizer，跳过"
+            return "⚠️ 无本地 tokenizer 资产，离线跳过"
         need = max(tok.get_vocab().values()) + 1
         cfg_v = TextTowerCfg().vocab_size
         assert cfg_v >= need, (
@@ -2554,17 +2554,45 @@ def main() -> int:
 
     def _tok_local_cache_first():
         """⛔ tokenizer 必须**本地优先** —— 慢网下远端会返回 HTML/限流页被当成 JSON。"""
-        from pathlib import Path
-        from kp.text.tokenizer import LOCAL_DIR, QWEN3
-        assert LOCAL_DIR.is_dir(), f"本地 tokenizer 目录不存在：{LOCAL_DIR}"
+        from kp.text.tokenizer import LOCAL_DIR, TEACHER_MODEL
+        if not LOCAL_DIR.is_dir():
+            return f"⚠️ 新克隆环境缺本地资产（{LOCAL_DIR}），离线跳过"
         need = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt")
         missing = [f for f in need if not (LOCAL_DIR / f).exists()]
         assert not missing, (
             f"本地缓存缺 {missing} ⛔ **只有 tokenizer_config.json 不够**"
             f"（那是配置不是词表）⇒ 踩过：HF 缓存正好只有它 ⇒ JSONDecodeError")
         sz = sum((LOCAL_DIR / f).stat().st_size for f in need) / 1e6
-        return f"本地齐备 {len(need)} 个文件 / {sz:.1f}MB（源 {QWEN3}）⇒ 离线可用"
+        return f"本地齐备 {len(need)} 个文件 / {sz:.1f}MB（源 {TEACHER_MODEL}）⇒ 离线可用"
     check("⛔ tokenizer 本地缓存齐备（离线可用）", _tok_local_cache_first)
+
+    def _tok_matches_distill_teacher():
+        """🔴 P0-1 防线：tokenizer 与 distill 教师必须**双向同源**，且混用必须显式报错。"""
+        import inspect
+        import tempfile
+        from pathlib import Path as _P
+        import torch as _t
+        from kp.text.tokenizer import TEACHER_MODEL, QWEN3
+        from kp.text.distill import extract_teacher
+
+        assert TEACHER_MODEL == "Qwen/Qwen3.5-4B-Base", (
+            f"默认教师应为 Qwen/Qwen3.5-4B-Base，实得 {TEACHER_MODEL!r}")
+        assert QWEN3 == TEACHER_MODEL, (
+            f"兼容别名 QWEN3 ({QWEN3!r}) 与 TEACHER_MODEL ({TEACHER_MODEL!r}) 不一致")
+        default_t = inspect.signature(extract_teacher).parameters["teacher"].default
+        assert default_t == TEACHER_MODEL, (
+            f"extract_teacher 默认教师 ({default_t!r}) 与 tokenizer ({TEACHER_MODEL!r}) 跨线")
+
+        d = _P(tempfile.gettempdir()) / "kp_tok_guard"
+        d.mkdir(parents=True, exist_ok=True)
+        bad_ids = d / "mismatch_ids.pt"
+        _t.save({"teacher": "Qwen/Qwen3-4B", "rows": [{"ids": [1, 2], "lang": "zh"}]}, bad_ids)
+        try:
+            extract_teacher(str(bad_ids), str(d / "unused.pt"), teacher=TEACHER_MODEL)
+        except ValueError:
+            return f"双向同源 ✓（{TEACHER_MODEL}），跨词表混用已阻断"
+        raise AssertionError("extract_teacher 未拦截跨词表 ids（静默错位风险）")
+    check("🔴 tokenizer 与蒸馏教师双向同源（防跨线错位）", _tok_matches_distill_teacher)
 
     # ---------------- 32. P1.8 蒸馏通路（教师离线一次）----------------
     section("32. P1.8 · 文本塔蒸馏通路（⛔ 教师未就位，只证数据侧）")
@@ -2582,7 +2610,10 @@ def main() -> int:
             '{"caption": "a girl under cherry blossoms", "lang": "en"}\n',
             encoding="utf-8")
         out = d / "ids.pt"
-        r = encode_captions(str(src), str(out), max_len=64)
+        try:
+            r = encode_captions(str(src), str(out), max_len=64, local_only=True)
+        except FileNotFoundError:
+            return "⚠️ 新克隆环境缺本地资产（models/Qwen3.5-4B-Base），离线跳过"
         assert r["count"] == 2, f"应编码 2 条，实得 {r['count']}"
         assert r["skipped"] == 0, f"不该有跳过，实得 {r['skipped']}"
         import torch
@@ -2618,9 +2649,9 @@ def main() -> int:
         """
         from kp.text.tokenizer import load_tokenizer
         try:
-            load_tokenizer()
+            load_tokenizer(local_only=True)
         except Exception:                                 # noqa: BLE001
-            return "⚠️ 无 tokenizer，跳过"
+            return "⚠️ 无本地 tokenizer 资产，离线跳过"
         return ("严格区分：①能编码 ✅(§31) / ②塔懂中文 ⛔未证(未蒸馏) / "
                 "③主干用中文 ⛔未开始 ⇒ 说'支持中文'必须指明是哪一件")
     check("⛔ 「支持中文」的三件事必须分开说", _distill_three_things_separated)
@@ -2892,6 +2923,126 @@ def main() -> int:
         assert "gettempdir" not in used, "同上"
         return "✅ 代码不引用 tempfile（docstring 提及不算）· 约定落在 out/"
     check("⛔ 检查点落在工作区（不用 tempfile）", _ckpt_path_is_durable)
+
+    # ---------------- 39. S4-Next 新主干 ----------------
+    section("39. S4-Next 新主干（DiT-Air + EDiT + REPA + Patch-Masking + Improved MeanFlow）")
+
+    def _s4_next_param_reduction():
+        """DiT-Air 共享 adaLN 应显著瘦身，meta device 下低于旧版 KP-S。"""
+        import torch as _t
+        from kp.config import DIT_S, S4_NEXT_S
+        from kp.models.dit import SingleStreamDiT
+        from kp.models.dit_next import S4NextDiT
+
+        with _t.device("meta"):
+            old_m = SingleStreamDiT(DIT_S)
+            new_m = S4NextDiT(S4_NEXT_S)
+        n_old = sum(p.numel() for p in old_m.parameters()) + sum(b.numel() for b in old_m.buffers())
+        n_new = sum(p.numel() for p in new_m.parameters()) + sum(b.numel() for b in new_m.buffers())
+        assert n_new < n_old * 0.85, f"S4-Next ({n_new}) 未明显瘦身于旧版 ({n_old})"
+        return f"S4-Next {n_new / 1e6:.1f}M < 旧版 {n_old / 1e6:.1f}M（−{(1 - n_new / n_old) * 100:.1f}%）"
+    check("DiT-Air 共享 adaLN 显著瘦身（< 85% 旧版参数量）", _s4_next_param_reduction)
+
+    def _s4_next_bus_bit_exact():
+        """S4NextDiT 接入 CapabilityBus 后，门控全 0 必须与裸模型 bit-exact。"""
+        import torch as _t
+        from kp.config import S4NextCfg
+        from kp.capability.delta_pack import DeltaPack
+        from kp.models.dit_next import S4NextDiT
+
+        cfg = S4NextCfg(dim=64, layers=4, heads=4, repa_layer=2, repa_dim=32)
+        m = S4NextDiT(cfg, text_dim=64, trainable=False).eval()
+        bus = m.capability_bus()
+        assert len(bus.layers) > 0, "S4NextDiT 未注册任何 GatedLinear"
+        x = _t.randn(1, 32, 8, 8)
+        t = _t.tensor([0.5])
+        txt = _t.randn(1, 6, 64)
+        with _t.no_grad():
+            y_bare, _, _ = m(x, t, text_ctx=txt)
+        for i, gl in enumerate(bus.layers):
+            pk = DeltaPack(f"d{i}", gl.in_features, gl.out_features, rank=4, seed=i)
+            with _t.no_grad():
+                pk.A.normal_()
+                pk.B.normal_()
+            gl.add_pack(pk)
+        bus.all_off()
+        with _t.no_grad():
+            y0, _, _ = m(x, t, text_ctx=txt)
+        assert _t.equal(y0, y_bare), "S4NextDiT 门控全 0 未能 bit-exact"
+        bus.all_on()
+        with _t.no_grad():
+            y_on, _, _ = m(x, t, text_ctx=txt)
+        assert not _t.equal(y_on, y_bare), "S4NextDiT 开启能力包后输出未改变"
+        bus.all_off()
+        with _t.no_grad():
+            y_off, _, _ = m(x, t, text_ctx=txt)
+        assert _t.equal(y_off, y_bare), "S4NextDiT 关回后未能恢复 bit-exact"
+        return f"挂载 {len(bus.layers)} 层 DeltaPack，gate=0 bit-exact / all_on 生效 / all_off 复原 ✓"
+    check("🔴 S4NextDiT 能力总线 gate=0 严格 bit-exact", _s4_next_bus_bit_exact)
+
+    def _s4_next_masking_and_repa():
+        """Patch-Masking 返回正确 keep_idx；推理 return_repa=False 零开销跳过。"""
+        import torch as _t
+        from kp.config import S4NextCfg
+        from kp.models.dit_next import S4NextDiT
+
+        cfg = S4NextCfg(dim=64, layers=4, heads=4, repa_layer=2, repa_dim=32)
+        m = S4NextDiT(cfg, text_dim=64, trainable=True)
+        x = _t.randn(2, 32, 8, 8)
+        t = _t.rand(2)
+        txt = _t.randn(2, 5, 64)
+        v_inf, repa_inf, idx_inf = m(x, t, text_ctx=txt, mask_ratio=0.0, return_repa=False)
+        assert v_inf.shape == x.shape and repa_inf is None and idx_inf is None
+        v_tr, repa_tr, idx_tr = m(
+            x, t, r=_t.rand(2), cfg_scale=_t.full((2,), 7.5),
+            text_ctx=txt, mask_ratio=0.75, return_repa=True,
+        )
+        assert v_tr.shape == (2, 16, 32) and repa_tr.shape == (2, 16, 32)
+        assert idx_tr is not None and idx_tr.shape == (2, 16)
+        return "无掩码推理 (2,32,8,8) / 75% 掩码+REPA (2,16,32) ✓"
+    check("Patch-Masking 契约与 REPA 推理零开销跳过", _s4_next_masking_and_repa)
+
+    def _s4_next_loss_backward():
+        """Improved MeanFlow + REPA 联合损失在掩码下梯度全通。"""
+        import torch as _t
+        from kp.config import S4NextCfg
+        from kp.models.dit_next import S4NextDiT
+        from kp.train.s4_next_loss import meanflow_repa_loss
+
+        cfg = S4NextCfg(dim=64, layers=4, heads=4, repa_layer=2, repa_dim=32)
+        m = S4NextDiT(cfg, text_dim=64, trainable=True)
+        x = _t.randn(2, 32, 8, 8)
+        tgt = _t.randn_like(x)
+        repa_tgt = _t.randn(2, 64, 32)
+        v, repa, idx = m(
+            x, _t.rand(2), r=_t.rand(2), cfg_scale=_t.full((2,), 7.5),
+            text_ctx=_t.randn(2, 5, 64), mask_ratio=0.75, return_repa=True,
+        )
+        loss, metrics = meanflow_repa_loss(
+            v, tgt, repa_feat=repa, repa_target=repa_tgt, keep_idx=idx,
+        )
+        loss.backward()
+        n_grad = sum(1 for p in m.parameters() if p.grad is not None)
+        assert n_grad > 0 and metrics["loss_total"] > 0
+        return f"联合损失={metrics['loss_total']:.4f}，{n_grad} 个参数张量梯度全通 ✓"
+    check("Improved MeanFlow + REPA 联合损失梯度全通", _s4_next_loss_backward)
+
+    def _s4_next_rf_compat():
+        """r=None / cfg_scale=None 时自动兼容标准 Rectified Flow 单时间步调用。"""
+        import torch as _t
+        from kp.config import S4NextCfg
+        from kp.models.dit_next import S4NextDiT
+
+        cfg = S4NextCfg(dim=64, layers=4, heads=4, repa_layer=2, repa_dim=32)
+        m = S4NextDiT(cfg, text_dim=64, trainable=False).eval()
+        x = _t.randn(1, 32, 8, 8)
+        t = _t.tensor([0.3])
+        with _t.no_grad():
+            y_default, _, _ = m(x, t)
+            y_explicit, _, _ = m(x, t, r=t, cfg_scale=_t.ones_like(t))
+        assert _t.equal(y_default, y_explicit)
+        return "r=None 缺省与 r=t 显式调用完全等价 ✓"
+    check("S4NextDiT 兼容单时间步 Rectified Flow 接口", _s4_next_rf_compat)
 
     # ---------------- 汇总 ----------------
     return _summary()

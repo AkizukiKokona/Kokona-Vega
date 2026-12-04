@@ -25,12 +25,15 @@ from .charabridge import CharaBridge
 from .common import RMSNorm, TimestepEmbedding, sincos_1d, sincos_2d
 from .dit import (Attention, DiTBlock, MLP, SingleStreamDiT, TextLayoutRouter,
                   build_attn_plan)
+from .dit_next import (EDiTCrossAttn, LinearCompressedSelfAttn, S4NextBlock,
+                       S4NextDiT)
 from .text_tower import TextTower, TextTowerCfg
 from .vae import HybridVAE
 
 __all__ = [
     "SingleStreamDiT", "DiTBlock", "Attention", "MLP", "TextLayoutRouter",
     "build_attn_plan",
+    "S4NextDiT", "S4NextBlock", "LinearCompressedSelfAttn", "EDiTCrossAttn",
     "HybridVAE",
     "TextTower", "TextTowerCfg",
     "CharaBridge",

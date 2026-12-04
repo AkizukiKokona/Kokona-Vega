@@ -101,7 +101,7 @@ class DiTCfg:
         ⇒ **要真实数字请跑 `python -m kp.arch_report`**（meta device 实测）。
         """
         d, L = self.dim, self.layers
-        per_block = 4 * d * d + int(round(self.mlp_ratio)) * d * d + 8 * d * d
+        per_block = 4 * d * d + int(round(2 * self.mlp_ratio)) * d * d + 8 * d * d
         return L * per_block + 2 * d * LATENT.total_ch
 
 
@@ -115,6 +115,28 @@ DIT_S = DiTCfg(dim=1152, layers=24, heads=16)
 #   全对比工具：`python -m kp.tools.kpm_sizing`
 #   ⚠️ 3:1 在 L=28 时**仍不整除**（需 L≡1 mod 4，见 kpm_sizing 的说明）
 DIT_M = DiTCfg(dim=1792, layers=28, heads=16)
+
+
+@dataclass(frozen=True)
+class S4NextCfg:
+    """S4-Next 主干配置（2026-12-03 拍板：DiT-Air + EDiT + REPA + Improved MeanFlow）。"""
+
+    dim: int = 1152
+    layers: int = 24
+    heads: int = 16
+    mlp_ratio: float = 2.5
+    latent_ch: int = 32
+    compress_ratio: int = 4
+    repa_layer: int = 8
+    repa_dim: int = 768
+
+    @property
+    def head_dim(self) -> int:
+        return self.dim // self.heads
+
+
+S4_NEXT_S = S4NextCfg(dim=1152, layers=24, heads=16)
+S4_NEXT_M = S4NextCfg(dim=1792, layers=28, heads=16)
 
 
 # ---------------------------------------------------------------------------

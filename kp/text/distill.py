@@ -58,19 +58,23 @@ os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HTTP_PROXY", "http://127.0.0.1:7897")
 os.environ.setdefault("HTTPS_PROXY", "http://127.0.0.1:7897")
 
+from .tokenizer import TEACHER_MODEL
+
 #: 设计稿 §4.1：多层特征聚合（不只取最后一层）
 # ⭐ LLM 的末层是为 next-token 优化的，**对图像生成并非最优** ⇒ 取浅层+多层融合更稳
-TEACHER_LAYERS = (8, 16, 24, 28)     # Qwen3.5-4B-Base 共 36 层，取这几层做聚合
+TEACHER_LAYERS = (8, 16, 24, 28)     # Qwen3.5-4B-Base 共 32 层，取这几层做聚合
 #: 蒸馏目标维度（与 `TextTowerCfg.out_dim` 对齐）
 STUDENT_DIM = 1024
 MAX_LEN = 128                          # ⭐ 蒸馏阶段用短序列（快）；正式训练再放开
 
 
-def encode_captions(src: str, out: str, max_len: int = MAX_LEN) -> Dict:
+def encode_captions(src: str, out: str, max_len: int = MAX_LEN,
+                    teacher: str = TEACHER_MODEL,
+                    local_only: bool = False) -> Dict:
     """jsonl（{"caption": ...}）→ ids（⛔ 不需要教师权重，纯 CPU 离线可做）。"""
     import torch
     from .tokenizer import load_tokenizer
-    tok = load_tokenizer()
+    tok = load_tokenizer(teacher, local_only=local_only)
     rows: List[Dict] = []
     skipped = 0
     p = Path(src)
@@ -91,14 +95,15 @@ def encode_captions(src: str, out: str, max_len: int = MAX_LEN) -> Dict:
             continue
         rows.append({"ids": tok.encode(cap, add_special_tokens=True)[:max_len],
                      "lang": o.get("lang", "zh")})
-    obj = {"max_len": max_len, "count": len(rows), "skipped": skipped, "rows": rows}
+    obj = {"teacher": teacher, "max_len": max_len, "count": len(rows),
+           "skipped": skipped, "rows": rows}
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(obj, out)
     return {"count": len(rows), "skipped": skipped, "out": out,
             "平均长度": round(sum(len(r["ids"]) for r in rows) / max(1, len(rows)), 1)}
 
 
-def extract_teacher(ids_pt: str, out: str, teacher: str = "Qwen/Qwen3.5-4B-Base",
+def extract_teacher(ids_pt: str, out: str, teacher: str = TEACHER_MODEL,
                     layers: Sequence[int] = TEACHER_LAYERS,
                     batch: int = 4) -> Dict:
     """抽教师的多层 hidden states（⛔ 需要教师权重，8GB，**离线跑一次**）。"""
@@ -106,6 +111,11 @@ def extract_teacher(ids_pt: str, out: str, teacher: str = "Qwen/Qwen3.5-4B-Base"
     from transformers import AutoModelForCausalLM
     from .tokenizer import load_tokenizer
     data = torch.load(ids_pt, weights_only=False)
+    ids_teacher = data.get("teacher")
+    if ids_teacher and ids_teacher != teacher:
+        raise ValueError(
+            f"tokenizer 与教师不同源：ids 产自 {ids_teacher!r}，当前教师为 {teacher!r}。"
+            "混用词表会导致静默错位，请重新用同一教师编码。")
     tok = load_tokenizer(teacher)
     try:
         mdl = AutoModelForCausalLM.from_pretrained(teacher, torch_dtype=torch.float16)
@@ -144,16 +154,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="P1.8 · 文本塔蒸馏")
     ap.add_argument("--encode", default=None, help="jsonl（caption 字段）→ ids")
     ap.add_argument("--out", default="out/distill/teacher.pt")
-    ap.add_argument("--teacher", default="Qwen/Qwen3.5-4B-Base")
+    ap.add_argument("--teacher", default=TEACHER_MODEL)
     ap.add_argument("--max-len", type=int, default=MAX_LEN)
     ap.add_argument("--layers", type=int, nargs="*", default=list(TEACHER_LAYERS))
     a = ap.parse_args(argv)
     if not a.encode:
-        print("用法：--encode <jsonl> [--out PATH] [--teacher Qwen/Qwen3.5-4B-Base]")
+        print(f"用法：--encode <jsonl> [--out PATH] [--teacher {TEACHER_MODEL}]")
         return 2
     # ① 先编码（离线可做）
     ids_path = a.out.replace(".pt", "_ids.pt")
-    r1 = encode_captions(a.encode, ids_path, a.max_len)
+    r1 = encode_captions(a.encode, ids_path, a.max_len, teacher=a.teacher)
     print(f"① 编码: {json.dumps(r1, ensure_ascii=False)}")
     # ② 再抽教师（需权重）
     r2 = extract_teacher(ids_path, a.out, a.teacher, a.layers)
