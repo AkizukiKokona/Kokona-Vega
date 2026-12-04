@@ -109,3 +109,7 @@ desktop.ini
 
 # 借来的第三方零件（不入库，见 vendor/README_KP.md）
 vendor/
+
+# ---------- 本地 AI 辅助记忆（仅存本机，不上传云端）----------
+.ai_memory/
+.workbuddy/
