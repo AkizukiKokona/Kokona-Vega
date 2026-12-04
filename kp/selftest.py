@@ -3044,6 +3044,35 @@ def main() -> int:
         return "r=None 缺省与 r=t 显式调用完全等价 ✓"
     check("S4NextDiT 兼容单时间步 Rectified Flow 接口", _s4_next_rf_compat)
 
+    def _s4_next_v2_rect_rope():
+        """2D RoPE + SwiGLU Mix-FFN 在非正方形竖图 (12×8) 下前向与 gate=0 bit-exact 成立。"""
+        import torch as _t
+        from kp.config import S4NextCfg
+        from kp.capability.delta_pack import DeltaPack
+        from kp.models.dit_next import S4NextDiT
+
+        cfg = S4NextCfg(dim=64, layers=2, heads=4, repa_layer=1, repa_dim=32)
+        m = S4NextDiT(cfg, text_dim=64, trainable=False).eval()
+        x = _t.randn(1, 32, 12, 8)
+        t = _t.tensor([0.5])
+        txt = _t.randn(1, 5, 64)
+        with _t.no_grad():
+            y_bare, _, _ = m(x, t, text_ctx=txt)
+        assert y_bare.shape == x.shape
+        bus = m.capability_bus()
+        for i, gl in enumerate(bus.layers):
+            pk = DeltaPack(f"r{i}", gl.in_features, gl.out_features, rank=2, seed=i)
+            with _t.no_grad():
+                pk.A.normal_()
+                pk.B.normal_()
+            gl.add_pack(pk)
+        bus.all_off()
+        with _t.no_grad():
+            y0, _, _ = m(x, t, text_ctx=txt)
+        assert _t.equal(y0, y_bare), "竖图 12×8 下 gate=0 未能 bit-exact"
+        return "竖图 (1,32,12,8) 2D RoPE + Mix-FFN 前向与 gate=0 bit-exact ✓"
+    check("S4-Next v2 非正方形竖图 (12×8) 2D RoPE + Mix-FFN", _s4_next_v2_rect_rope)
+
     # ---------------- 汇总 ----------------
     return _summary()
 

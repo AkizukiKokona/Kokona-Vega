@@ -196,6 +196,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--extra-latents", default=None, help="可选：额外画风融合 latent .pt")
     ap.add_argument("--extra-text-emb", default=None, help="可选：额外画风融合文本 embedding .pt")
     ap.add_argument("--extra-repeat", type=int, default=1, help="额外画风数据在训练池中的过采样倍数")
+    ap.add_argument("--repa-feats", default=None, help="可选：REPA 视觉老师特征 .pt")
+    ap.add_argument("--repa-weight", type=float, default=0.5, help="REPA 语义对齐损失权重")
+    ap.add_argument("--const-lr", action="store_true", help="预热后保持恒定学习率（不做余弦衰减）")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--ckpt-every", type=int, default=1000)
     ap.add_argument("--resume", default=None, help="可选：从已有检查点续训")
@@ -218,6 +221,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tr_lat, val_lat = latents[:tr_n], (latents[tr_n:] if val_n > 0 else latents[:min(32, n)])
     tr_emb, val_emb = embs[:tr_n], (embs[tr_n:] if val_n > 0 else embs[:min(32, n)])
 
+    tr_repa = None
+    repa_dim = 768
+    if a.repa_feats and Path(a.repa_feats).exists():
+        rp_obj = torch.load(a.repa_feats, weights_only=False)
+        rp_all = rp_obj["feats"] if isinstance(rp_obj, dict) else rp_obj
+        tr_repa = rp_all[:tr_n]
+        repa_dim = int(tr_repa.shape[-1])
+        print(f"  [REPA] 已加载视觉老师特征 {tuple(tr_repa.shape)} (w={a.repa_weight})", flush=True)
+
     if a.extra_latents and a.extra_text_emb:
         ex_lat_o = torch.load(a.extra_latents, weights_only=False)
         ex_txt_o = torch.load(a.extra_text_emb, weights_only=False)
@@ -235,7 +247,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     text_dim = int(embs.shape[-1])
     cfg = S4NextCfg(
         dim=a.dim, layers=a.layers, heads=a.heads,
-        latent_ch=latent_ch, repa_layer=max(1, a.layers // 3),
+        latent_ch=latent_ch, repa_layer=max(1, a.layers // 3), repa_dim=repa_dim,
     )
     model = S4NextDiT(cfg, text_dim=text_dim, trainable=True).to(dev)
     ema_model = copy.deepcopy(model).eval()
@@ -272,13 +284,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     model.train()
     for step in range(start_step + 1, a.steps + 1):
-        mult = _lr_mult(step, a.warmup, a.steps)
+        mult = (min(1.0, step / max(1, a.warmup)) if a.const_lr else _lr_mult(step, a.warmup, a.steps))
         for g, blr in zip(opt.param_groups, base_lrs):
             g["lr"] = blr * mult
 
         idx = torch.randint(0, tr_n, (a.batch,))
         x0 = tr_lat[idx].to(dev, dtype=torch.float32, non_blocking=True)
         ctx = tr_emb[idx].to(dev, dtype=torch.float32, non_blocking=True)
+        rp_tgt = tr_repa[idx].to(dev, dtype=torch.float32, non_blocking=True) if tr_repa is not None else None
 
         if a.p_drop > 0.0:
             drop = torch.rand(a.batch, device=dev) < a.p_drop
@@ -300,12 +313,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         v_target = eps - x0
 
         opt.zero_grad(set_to_none=True)
+        use_repa = (rp_tgt is not None and a.repa_weight > 0.0)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
-            v_pred, _, keep_idx = model(
+            v_pred, repa_feat, keep_idx = model(
                 x_t, t, r=r, cfg_scale=cfg_scale, text_ctx=ctx,
-                mask_ratio=a.mask_ratio, return_repa=False,
+                mask_ratio=a.mask_ratio, return_repa=use_repa,
             )
-            loss, _ = meanflow_repa_loss(v_pred, v_target, keep_idx=keep_idx, repa_weight=0.0)
+            loss, _ = meanflow_repa_loss(
+                v_pred, v_target, repa_feat=repa_feat, repa_target=rp_tgt,
+                keep_idx=keep_idx, repa_weight=(a.repa_weight if use_repa else 0.0),
+            )
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()

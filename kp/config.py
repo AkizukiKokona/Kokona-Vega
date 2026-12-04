@@ -124,7 +124,7 @@ class S4NextCfg:
     dim: int = 1152
     layers: int = 24
     heads: int = 16
-    mlp_ratio: float = 2.5
+    mlp_ratio: float = 2.0
     latent_ch: int = 32
     compress_ratio: int = 4
     repa_layer: int = 8

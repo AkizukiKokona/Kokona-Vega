@@ -1,4 +1,4 @@
-"""S4-Next 单流 DiT 主干（DiT-Air 共享 adaLN + EDiT 混搭注意力 + REPA + Patch-Masking + Improved MeanFlow）。
+"""S4-Next v2 单流 DiT 主干：DiT-Air + EDiT(2D RoPE / 2D 压缩) + SwiGLU Mix-FFN + REPA + Patch-Masking + Improved MeanFlow。
 
 原生接入 `GatedLinear` 与 `CapabilityBus`，满足门控全 0 时与裸模型 bit-exact。
 """
@@ -14,7 +14,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ..capability.bus import CapabilityBus, GatedLinear
 from ..config import S4NextCfg, S4_NEXT_S
-from .common import RMSNorm, TimestepEmbedding, sincos_2d
+from .common import RMSNorm, TimestepEmbedding
 from .dit import freeze_backbone_
 
 __all__ = [
@@ -34,8 +34,44 @@ def _gl(in_f: int, out_f: int, std: float = 0.02, bias: bool = False,
     return GatedLinear(w, b, trainable=trainable)
 
 
+def _build_rope_2d(
+    h: int, w: int, head_dim: int, device: torch.device, dtype: torch.dtype,
+    theta: float = 10000.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """构造 2D RoPE 旋转表（前半 head_dim 编码 Y 轴，后半编码 X 轴），返回 `[H*W, head_dim]`。"""
+    half = head_dim // 2
+    quarter = max(1, half // 2)
+    freqs = 1.0 / (theta ** (torch.arange(0, quarter, device=device, dtype=torch.float32) / quarter))
+
+    ys = torch.arange(h, device=device, dtype=torch.float32)
+    xs = torch.arange(w, device=device, dtype=torch.float32)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    ang_y = gy.reshape(-1, 1) * freqs.unsqueeze(0)  # [N, quarter]
+    ang_x = gx.reshape(-1, 1) * freqs.unsqueeze(0)  # [N, quarter]
+
+    ang = torch.cat([ang_y, ang_y, ang_x, ang_x], dim=-1)  # [N, head_dim] (若整除 4)
+    if ang.shape[-1] < head_dim:
+        ang = F.pad(ang, (0, head_dim - ang.shape[-1]))
+    elif ang.shape[-1] > head_dim:
+        ang = ang[:, :head_dim]
+    return ang.cos().to(dtype), ang.sin().to(dtype)
+
+
+def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """对 `[B, H, N, Dh]` 施加 2D RoPE。`cos/sin` 支持 `[N, Dh]` 或 `[B, N, Dh]`。"""
+    if cos.dim() == 2:
+        cos_e = cos.unsqueeze(0).unsqueeze(0)
+        sin_e = sin.unsqueeze(0).unsqueeze(0)
+    else:
+        cos_e = cos.unsqueeze(1)
+        sin_e = sin.unsqueeze(1)
+    x1, x2 = x.chunk(2, dim=-1)
+    rot = torch.cat([-x2, x1], dim=-1)
+    return x * cos_e + rot * sin_e
+
+
 class LinearCompressedSelfAttn(nn.Module):
-    """EDiT 图像内线性压缩自注意力（仅在高 token 网格 N >= min_compress_tokens 时压缩 K/V）。"""
+    """EDiT 图像内自注意力：集成 2D RoPE；仅在 N >= min_compress_tokens 时做 2D 2×2 空间压缩。"""
 
     def __init__(self, dim: int, heads: int, compress_ratio: int = 4,
                  min_compress_tokens: int = 1024, trainable: bool = False):
@@ -49,7 +85,12 @@ class LinearCompressedSelfAttn(nn.Module):
         self.k_norm = RMSNorm(self.head_dim)
         self.out = _gl(dim, dim, trainable=trainable)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: Tuple[torch.Tensor, torch.Tensor],
+        hw: Optional[Tuple[int, int]] = None,
+    ) -> torch.Tensor:
         B, N, D = x.shape
         H, Dh = self.heads, self.head_dim
         q, k, v = self.qkv(x).chunk(3, dim=-1)
@@ -57,10 +98,21 @@ class LinearCompressedSelfAttn(nn.Module):
         k = self.k_norm(k.view(B, N, H, Dh)).transpose(1, 2)
         v = v.view(B, N, H, Dh).transpose(1, 2)
 
+        cos, sin = rope
+        q = _apply_rope(q, cos, sin)
+        k = _apply_rope(k, cos, sin)
+
         r = self.compress_ratio
-        if r > 1 and N >= self.min_compress_tokens and N % r == 0:
-            k = k.reshape(B, H, N // r, r, Dh).mean(dim=3)
-            v = v.reshape(B, H, N // r, r, Dh).mean(dim=3)
+        if r > 1 and N >= self.min_compress_tokens:
+            if hw is not None and hw[0] % 2 == 0 and hw[1] % 2 == 0:
+                hg, wg = hw
+                k2 = k.reshape(B, H, hg, wg, Dh).permute(0, 1, 4, 2, 3).reshape(B * H, Dh, hg, wg)
+                v2 = v.reshape(B, H, hg, wg, Dh).permute(0, 1, 4, 2, 3).reshape(B * H, Dh, hg, wg)
+                k = F.avg_pool2d(k2, kernel_size=2, stride=2).reshape(B, H, Dh, -1).transpose(2, 3)
+                v = F.avg_pool2d(v2, kernel_size=2, stride=2).reshape(B, H, Dh, -1).transpose(2, 3)
+            elif N % r == 0:
+                k = k.reshape(B, H, N // r, r, Dh).mean(dim=3)
+                v = v.reshape(B, H, N // r, r, Dh).mean(dim=3)
         out = F.scaled_dot_product_attention(q, k, v)
         return self.out(out.transpose(1, 2).reshape(B, N, D))
 
@@ -91,12 +143,13 @@ class EDiTCrossAttn(nn.Module):
 
 
 class S4NextBlock(nn.Module):
-    """DiT-Air 共享 adaLN + EDiT 混搭注意力块。"""
+    """DiT-Air 共享 adaLN + EDiT 混搭注意力 + SwiGLU Mix-FFN 块。"""
 
-    def __init__(self, dim: int, heads: int, mlp_ratio: float = 2.5,
+    def __init__(self, dim: int, heads: int, mlp_ratio: float = 2.0,
                  compress_ratio: int = 4, trainable: bool = False):
         super().__init__()
         hidden = int(dim * mlp_ratio)
+        self.hidden = hidden
         self.norm1 = RMSNorm(dim)
         self.self_attn = LinearCompressedSelfAttn(
             dim, heads, compress_ratio=compress_ratio, trainable=trainable,
@@ -104,25 +157,42 @@ class S4NextBlock(nn.Module):
         self.norm_cross = RMSNorm(dim)
         self.cross_attn = EDiTCrossAttn(dim, heads, trainable=trainable)
         self.norm2 = RMSNorm(dim)
-        self.fc1 = _gl(dim, hidden, trainable=trainable)
-        self.fc2 = _gl(hidden, dim, trainable=trainable)
-        # DiT-Air：仅保留每层轻量 6d 偏置，不重复建 d->6d 稠密投影
+        # SwiGLU + 零初始化 3×3 Depthwise Conv Mix-FFN（强化局部细线条）
+        self.w_gate = _gl(dim, hidden, trainable=trainable)
+        self.w_up = _gl(dim, hidden, trainable=trainable)
+        self.dw_conv = nn.Conv2d(hidden, hidden, kernel_size=3, padding=1, groups=hidden)
+        nn.init.zeros_(self.dw_conv.weight)
+        nn.init.zeros_(self.dw_conv.bias)
+        self.w_down = _gl(hidden, dim, trainable=trainable)
         self.layer_bias = nn.Parameter(torch.zeros(6 * dim))
 
-    def forward(self, x: torch.Tensor, txt: torch.Tensor,
-                shared_mod: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        txt: torch.Tensor,
+        shared_mod: torch.Tensor,
+        rope: Tuple[torch.Tensor, torch.Tensor],
+        hw: Optional[Tuple[int, int]] = None,
+    ) -> torch.Tensor:
         mod = shared_mod + self.layer_bias
         s1, sc1, g1, s2, sc2, g2 = mod.chunk(6, dim=-1)
         h = self.norm1(x) * (1.0 + sc1.unsqueeze(1)) + s1.unsqueeze(1)
-        x = x + (1.0 + g1.unsqueeze(1)) * self.self_attn(h)
+        x = x + (1.0 + g1.unsqueeze(1)) * self.self_attn(h, rope=rope, hw=hw)
         x = x + self.cross_attn(self.norm_cross(x), txt)
+
         h = self.norm2(x) * (1.0 + sc2.unsqueeze(1)) + s2.unsqueeze(1)
-        x = x + (1.0 + g2.unsqueeze(1)) * self.fc2(F.silu(self.fc1(h)))
+        mid = F.silu(self.w_gate(h)) * self.w_up(h)
+        if hw is not None:
+            hg, wg = hw
+            B = mid.shape[0]
+            m2 = mid.transpose(1, 2).reshape(B, self.hidden, hg, wg)
+            mid = mid + self.dw_conv(m2).flatten(2).transpose(1, 2)
+        x = x + (1.0 + g2.unsqueeze(1)) * self.w_down(mid)
         return x
 
 
 class S4NextDiT(nn.Module):
-    """S4-Next 主干：DiT-Air + EDiT + REPA + Patch-Masking + Improved MeanFlow。"""
+    """S4-Next v2 主干：DiT-Air + EDiT(2D RoPE) + SwiGLU Mix-FFN + REPA + Patch-Masking + Improved MeanFlow。"""
 
     def __init__(self, cfg: Optional[S4NextCfg] = None,
                  text_dim: Optional[int] = None,
@@ -141,7 +211,6 @@ class S4NextDiT(nn.Module):
         self.r_embed = TimestepEmbedding(d)
         self.cfg_embed = TimestepEmbedding(d)
 
-        # DiT-Air：跨层共享一套 adaLN 投影
         self.shared_adaLN = nn.Sequential(nn.SiLU(), nn.Linear(d, 6 * d))
         nn.init.zeros_(self.shared_adaLN[-1].weight)
         nn.init.zeros_(self.shared_adaLN[-1].bias)
@@ -153,7 +222,6 @@ class S4NextDiT(nn.Module):
             )
             for _ in range(cfg.layers)
         ])
-        # REPA 训练期投影头（return_repa=False 时不参与前向）
         self.repa_proj = nn.Sequential(
             nn.Linear(d, d),
             nn.SiLU(),
@@ -183,40 +251,38 @@ class S4NextDiT(nn.Module):
         return_repa: bool = False,
         grad_ckpt: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """前向传播。
-
-        `mask_ratio > 0` 时返回 `(v_tokens [B, N_keep, C], repa_feat, keep_idx)`；
-        `mask_ratio == 0` 时返回 `(v_grid [B, C, H, W], repa_feat, None)`。
-        """
         B, C, H, W = x.shape
         tokens = x.flatten(2).transpose(1, 2)
         N = tokens.shape[1]
-        pos = sincos_2d(H, W, self.dim).to(device=tokens.device, dtype=tokens.dtype)
-        h = self.patch_embed(tokens) + pos
+        h = self.patch_embed(tokens)
 
+        cos_2d, sin_2d = _build_rope_2d(H, W, self.cfg.head_dim, tokens.device, tokens.dtype)
         keep_idx = None
+        hw: Optional[Tuple[int, int]] = (H, W)
         if mask_ratio > 0.0:
             keep_n = max(4, (int(round(N * (1.0 - mask_ratio))) // 4) * 4)
             perm = torch.rand(B, N, device=tokens.device).argsort(dim=1)
             keep_idx = perm[:, :keep_n]
             h = torch.gather(h, 1, keep_idx.unsqueeze(-1).expand(-1, -1, self.dim))
+            dh = self.cfg.head_dim
+            cos_2d = torch.gather(cos_2d.unsqueeze(0).expand(B, -1, -1), 1, keep_idx.unsqueeze(-1).expand(-1, -1, dh))
+            sin_2d = torch.gather(sin_2d.unsqueeze(0).expand(B, -1, -1), 1, keep_idx.unsqueeze(-1).expand(-1, -1, dh))
+            hw = None
+        rope = (cos_2d, sin_2d)
 
         r_eff = t if r is None else r
         cfg_eff = torch.ones_like(t) if cfg_scale is None else cfg_scale
         c = self.t_embed(t) + self.r_embed(r_eff) + self.cfg_embed(cfg_eff)
         shared_mod = self.shared_adaLN(c)
 
-        if text_ctx is None:
-            txt_h = tokens.new_zeros((B, 1, self.dim))
-        else:
-            txt_h = self.text_proj(text_ctx)
+        txt_h = tokens.new_zeros((B, 1, self.dim)) if text_ctx is None else self.text_proj(text_ctx)
 
         repa_feat = None
         for idx, blk in enumerate(self.blocks):
             if grad_ckpt and self.training:
-                h = checkpoint(blk, h, txt_h, shared_mod, use_reentrant=False)
+                h = checkpoint(blk, h, txt_h, shared_mod, rope, hw, use_reentrant=False)
             else:
-                h = blk(h, txt_h, shared_mod)
+                h = blk(h, txt_h, shared_mod, rope=rope, hw=hw)
             if return_repa and idx == self.repa_layer:
                 repa_feat = self.repa_proj(h)
 
