@@ -1,10 +1,7 @@
-# 📍 KP 项目检查点（CHECKPOINT · 自动生成）
+# 📍 Kokona-Vega 项目检查点（CHECKPOINT）
 
-> 🤖 本文件由 `python -m kp.tools_readme_progress --sync-checkpoint` **自动生成**。
-> **会变的数字一律现算**（代码行 / 自检项 / 参数量 / 图片数 / 门状态 / git 状态）；
-> **判断与教训是手写的**（那些不会过期）。
->
-> 更新时间 **2026-12-03** · 分支 `main` · S4-Next 基线清理（修 P0-1/P0-2 + 同步文档 + 登记新架构路线）
+> 更新时间 **2026-12-04** · 分支 `main` · 远端 `https://github.com/AkizukiKokona/Kokona-Vega`
+> *当前处于预发布开发阶段（内部暂不标版本号，首个正式发布为 1.0）。*
 
 ---
 
@@ -12,7 +9,7 @@
 
 | 问 | 答 |
 |---|---|
-| 现在到哪了？ | **S4-Next 新主干已落地**（`kp/models/dit_next.py` + `kp/train/s4_next_loss.py`），旧文档已归档，自检 **150 项** |
+| 现在到哪了？ | **Kokona-Vega 主干已成型**（`kp/models/dit_next.py`：2D RoPE + SwiGLU Mix-FFN + 原生 `ref_x` + `text_mask` + REPA + MeanFlow），自检 **153 项** |
 | 出图了吗？ | ✅ **已出首图**（10-05 自训 DiT 35.1M/600 步 + DC-AE）；10-06 提示敏感性拉到 42% |
 | 最大瓶颈？ | 🔴 **训练量与配方定标**（8GB 单卡从零训）；文本学生塔（290.4M）待蒸馏 |
 | 新架构路线？ | **DC-AE+REPA vs RAE 对照** → **DiT-Air + EDiT + Patch-Masking** → **Improved MeanFlow** |

@@ -3073,6 +3073,48 @@ def main() -> int:
         return "竖图 (1,32,12,8) 2D RoPE + Mix-FFN 前向与 gate=0 bit-exact ✓"
     check("S4-Next v2 非正方形竖图 (12×8) 2D RoPE + Mix-FFN", _s4_next_v2_rect_rope)
 
+    def _s4_next_ref_and_text_mask():
+        """原生参考图 ref_x 拼接与 text_mask 屏蔽 pad 占位符均生效。"""
+        import torch as _t
+        from kp.config import S4NextCfg
+        from kp.models.dit_next import S4NextDiT
+
+        cfg = S4NextCfg(dim=64, layers=2, heads=4, repa_layer=1, repa_dim=32)
+        m = S4NextDiT(cfg, text_dim=64, trainable=False).eval()
+        x = _t.randn(1, 32, 8, 8)
+        t = _t.tensor([0.5])
+        ref1 = _t.randn(1, 32, 8, 8)
+        ref2 = _t.randn(1, 32, 8, 8)
+        txt = _t.randn(1, 6, 64)
+        mask_all = _t.ones(1, 6, dtype=_t.bool)
+        mask_half = _t.tensor([[True, True, True, False, False, False]])
+        with _t.no_grad():
+            y_r1, _, _ = m(x, t, text_ctx=txt, text_mask=mask_all, ref_x=ref1)
+            y_r2, _, _ = m(x, t, text_ctx=txt, text_mask=mask_all, ref_x=ref2)
+            y_m, _, _ = m(x, t, text_ctx=txt, text_mask=mask_half, ref_x=ref1)
+        assert y_r1.shape == x.shape and not _t.equal(y_r1, y_r2), "ref_x 未生效"
+        assert not _t.equal(y_r1, y_m), "text_mask 未生效"
+        return "ref_x 参考图拼接 + text_mask 屏蔽 pad 均生效 ✓"
+    check("Kokona-Vega 原生参考图 ref_x 与 text_mask 生效", _s4_next_ref_and_text_mask)
+
+    def _s4_next_strip_training_heads():
+        """strip_training_heads_() 一键剥离 REPA 投影头后参数减少且推理正常。"""
+        import torch as _t
+        from kp.config import S4NextCfg
+        from kp.models.dit_next import S4NextDiT
+
+        cfg = S4NextCfg(dim=64, layers=2, heads=4, repa_layer=1, repa_dim=32)
+        m = S4NextDiT(cfg, text_dim=64, trainable=True).eval()
+        n_before = sum(p.numel() for p in m.parameters())
+        m.strip_training_heads_()
+        n_after = sum(p.numel() for p in m.parameters())
+        assert n_after < n_before and m.repa_proj is None
+        with _t.no_grad():
+            y, repa, _ = m(_t.randn(1, 32, 8, 8), _t.tensor([0.5]), return_repa=True)
+        assert y.shape == (1, 32, 8, 8) and repa is None
+        return f"剥离 REPA 投影头 ({n_before} -> {n_after}) 且推理正常 ✓"
+    check("Kokona-Vega 推理导出剥离训练头 strip_training_heads_()", _s4_next_strip_training_heads)
+
     # ---------------- 汇总 ----------------
     return _summary()
 

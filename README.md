@@ -1,9 +1,10 @@
-# KokonaPolaris-S4 · 心夏北极星（KP）
+# Kokona-Vega
 
-> **自研文生图架构**（非 SDXL / Flux 修补）。主打二次元 / 日系，写实是**主干内生的 domain 旋钮**。
-> **无底模，一个权重都不继承。**
+> **仓库地址**：https://github.com/AkizukiKokona/Kokona-Vega  
+> **目标**：**本地轮椅版轻量高性能文生图架构** —— 8GB 消费卡流畅运行、原生支持中文长提示词（无 77 token 限制）、支持直接塞参考图（`ref_x`）配合中文描述出图、无底模从零自研。  
+> *当前处于预发布开发阶段（内部暂不标版本号，首个正式发布版本为 1.0）。*
 
-⚠️ **本仓库是「设计 + 参考实现骨架 + S4-Next 新主干」，不是成品模型。** 离线纯 CPU 骨架自检 **150 项**（无 `models/` 资产的新克隆环境自动离线跳过需词表项；含 `models/` 资产全量通过）。
+⚠️ **本仓库是「设计 + 参考实现骨架 + 训练探针」，不是成品模型。** 离线纯 CPU 骨架自检 **153 项**（无 `models/` 资产的新克隆环境自动离线跳过需词表项；含 `models/` 资产全量通过）。
 
 > 🧭 **S4-Next 架构演进方向（2026-12-03 拍板）**：
 > - **压缩器**：**DC-AE f32c32（32×）+ REPA** vs **RAE**（8GB 实测对照后定型）
@@ -134,18 +135,18 @@
 > - 新主干代码位于 `kp/models/dit_next.py`（`S4NextDiT`）与 `kp/train/s4_next_loss.py`。
 
 ```bash
-git clone https://github.com/AkizukiKokona/KokonaPolaris-S4.git
-cd KokonaPolaris-S4
+git clone https://github.com/AkizukiKokona/Kokona-Vega.git
+cd Kokona-Vega
 
 # 新环境第一条命令：路径体检 → 依赖检查 → 跑自检 → 缺口清单
 python tools/onboard.py
 ```
 
-**`torch` / `numpy` / `pillow` 可跑离线骨架自检（150 项，需 `models/` 资产的词表项在无资产时自动离线跳过）**；下载 `models/` 资产后跑全量自检。
+**`torch` / `numpy` / `pillow` 可跑离线骨架自检（153 项，需 `models/` 资产的词表项在无资产时自动离线跳过）**；下载 `models/` 资产后跑全量自检。
 
 | 常用命令 | 作用 |
 |---|---|
-| `python -m kp.selftest` | **150 项不变量自检**（纯 CPU，离线安全） |
+| `python -m kp.selftest` | **153 项不变量自检**（纯 CPU，离线安全） |
 | `python -m kp.arch_report` | 架构速览 + 真实参数量核对 |
 | `python -m kp.character.pipeline` | 角色卡数据管线 |
 | `python -m kp.train.fitter` | Character Fitter 训练闭环 |

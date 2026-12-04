@@ -1,6 +1,7 @@
-"""KokonaPolaris-S4（心夏北极星 / KP）· 参考实现骨架
+"""Kokona-Vega（原 KokonaPolaris-S4）· 轻量高性能文生图参考实现
 
-设计稿见 `design/KokonaPolaris_*.md`（主文档 v1.19 / 补充 01–14）。
+仓库：https://github.com/AkizukiKokona/Kokona-Vega
+设计稿见 `design/KokonaPolaris_*.md`（当前处于预发布阶段，首个正式发布为 1.0）。
 
 分层：
     kp.latent      32ch latent 切分与打包工具（2026-10-05 起对齐 DC-AE f32c32，32× 压缩）

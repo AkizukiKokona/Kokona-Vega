@@ -1,6 +1,6 @@
-# KokonaPolaris-S4 架构设计方案
+# Kokona-Vega 架构设计方案（原 KokonaPolaris-S4）
 
-**心夏北极星** · 缩写 **KP**
+**Kokona-Vega** · 仓库：`https://github.com/AkizukiKokona/Kokona-Vega`（预发布阶段，首个正式发布为 1.0）
 
 面向 NVFP4 / SM120 的原生低显存文生图模型架构
 单流 DiT · 混合 Latent · 可插拔能力总线 · 可逆擦除账本

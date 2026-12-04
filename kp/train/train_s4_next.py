@@ -213,13 +213,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     txt_obj = torch.load(a.text_emb, weights_only=False)
     latents = lat_obj["z"] if isinstance(lat_obj, dict) else lat_obj
     embs = txt_obj["emb"] if isinstance(txt_obj, dict) else txt_obj  # 保留 CPU fp16 省内存
+    masks = txt_obj.get("mask") if isinstance(txt_obj, dict) else None
 
     n = min(latents.shape[0], embs.shape[0])
     latents, embs = latents[:n], embs[:n]
+    if masks is not None:
+        masks = masks[:n]
     val_n = min(a.val_split, n // 5) if a.val_split > 0 else 0
     tr_n = n - val_n
     tr_lat, val_lat = latents[:tr_n], (latents[tr_n:] if val_n > 0 else latents[:min(32, n)])
     tr_emb, val_emb = embs[:tr_n], (embs[tr_n:] if val_n > 0 else embs[:min(32, n)])
+    tr_mask = masks[:tr_n] if masks is not None else None
 
     tr_repa = None
     repa_dim = 768
@@ -235,11 +239,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ex_txt_o = torch.load(a.extra_text_emb, weights_only=False)
         ex_lat = ex_lat_o["z"] if isinstance(ex_lat_o, dict) else ex_lat_o
         ex_emb = ex_txt_o["emb"] if isinstance(ex_txt_o, dict) else ex_txt_o
+        ex_mask = ex_txt_o.get("mask") if isinstance(ex_txt_o, dict) else None
         ex_n = min(ex_lat.shape[0], ex_emb.shape[0])
         ex_use = max(1, ex_n - 20)  # 留出末尾 20 条防止与验证出图重叠
         rep = max(1, a.extra_repeat)
         tr_lat = torch.cat([tr_lat.to(torch.float16)] + [ex_lat[:ex_use].to(torch.float16)] * rep, dim=0)
         tr_emb = torch.cat([tr_emb.to(torch.float16)] + [ex_emb[:ex_use].to(torch.float16)] * rep, dim=0)
+        if tr_mask is not None:
+            em_use = ex_mask[:ex_use].bool() if ex_mask is not None else torch.ones((ex_use, tr_emb.shape[1]), dtype=torch.bool)
+            tr_mask = torch.cat([tr_mask.bool()] + [em_use] * rep, dim=0)
         tr_n = int(tr_lat.shape[0])
         print(f"  [融合] 已混入额外画风 {ex_use}×{rep} 条 -> 总训练池 {tr_n} 条", flush=True)
 
@@ -291,11 +299,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         idx = torch.randint(0, tr_n, (a.batch,))
         x0 = tr_lat[idx].to(dev, dtype=torch.float32, non_blocking=True)
         ctx = tr_emb[idx].to(dev, dtype=torch.float32, non_blocking=True)
+        ctx_mask = tr_mask[idx].to(dev, non_blocking=True) if tr_mask is not None else None
         rp_tgt = tr_repa[idx].to(dev, dtype=torch.float32, non_blocking=True) if tr_repa is not None else None
 
         if a.p_drop > 0.0:
             drop = torch.rand(a.batch, device=dev) < a.p_drop
             ctx[drop] = 0.0
+            if ctx_mask is not None:
+                ctx_mask[drop] = False
 
         t = torch.sigmoid(torch.randn(a.batch, device=dev))
         r = t.clone()
@@ -316,7 +327,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         use_repa = (rp_tgt is not None and a.repa_weight > 0.0)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
             v_pred, repa_feat, keep_idx = model(
-                x_t, t, r=r, cfg_scale=cfg_scale, text_ctx=ctx,
+                x_t, t, r=r, cfg_scale=cfg_scale, text_ctx=ctx, text_mask=ctx_mask,
                 mask_ratio=a.mask_ratio, return_repa=use_repa,
             )
             loss, _ = meanflow_repa_loss(
