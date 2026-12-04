@@ -197,6 +197,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--extra-text-emb", default=None, help="可选：额外画风融合文本 embedding .pt")
     ap.add_argument("--extra-repeat", type=int, default=1, help="额外画风数据在训练池中的过采样倍数")
     ap.add_argument("--repa-feats", default=None, help="可选：REPA 视觉老师特征 .pt")
+    ap.add_argument("--extra-repa-feats", default=None, help="可选：额外画风融合 REPA 特征 .pt")
+    ap.add_argument("--extra-val-holdout", type=int, default=40, help="额外画风集末尾留出不入训的数量")
     ap.add_argument("--repa-weight", type=float, default=0.5, help="REPA 语义对齐损失权重")
     ap.add_argument("--const-lr", action="store_true", help="预热后保持恒定学习率（不做余弦衰减）")
     ap.add_argument("--eval-every", type=int, default=500)
@@ -241,13 +243,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ex_emb = ex_txt_o["emb"] if isinstance(ex_txt_o, dict) else ex_txt_o
         ex_mask = ex_txt_o.get("mask") if isinstance(ex_txt_o, dict) else None
         ex_n = min(ex_lat.shape[0], ex_emb.shape[0])
-        ex_use = max(1, ex_n - 20)  # 留出末尾 20 条防止与验证出图重叠
+        hold = min(a.extra_val_holdout, ex_n // 5)
+        ex_use = max(1, ex_n - hold)
         rep = max(1, a.extra_repeat)
         tr_lat = torch.cat([tr_lat.to(torch.float16)] + [ex_lat[:ex_use].to(torch.float16)] * rep, dim=0)
         tr_emb = torch.cat([tr_emb.to(torch.float16)] + [ex_emb[:ex_use].to(torch.float16)] * rep, dim=0)
         if tr_mask is not None:
             em_use = ex_mask[:ex_use].bool() if ex_mask is not None else torch.ones((ex_use, tr_emb.shape[1]), dtype=torch.bool)
             tr_mask = torch.cat([tr_mask.bool()] + [em_use] * rep, dim=0)
+        if tr_repa is not None and a.extra_repa_feats and Path(a.extra_repa_feats).exists():
+            ex_rp_o = torch.load(a.extra_repa_feats, weights_only=False)
+            ex_rp = ex_rp_o["feats"] if isinstance(ex_rp_o, dict) else ex_rp_o
+            tr_repa = torch.cat([tr_repa.to(torch.float16)] + [ex_rp[:ex_use].to(torch.float16)] * rep, dim=0)
         tr_n = int(tr_lat.shape[0])
         print(f"  [融合] 已混入额外画风 {ex_use}×{rep} 条 -> 总训练池 {tr_n} 条", flush=True)
 
